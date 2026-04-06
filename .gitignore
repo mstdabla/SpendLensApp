@@ -39,3 +39,9 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# personal data — never commit real SMS or expense exports
+all_sms.txt
+cleaned_expenses.json
+*.sms.txt
+*.sms.json

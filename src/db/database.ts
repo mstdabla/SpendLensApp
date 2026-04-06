@@ -1,0 +1,186 @@
+import { openDatabaseSync, SQLiteDatabase } from 'expo-sqlite';
+
+// ─── Open database ────────────────────────────────────────────────────────────
+
+const db: SQLiteDatabase = openDatabaseSync('spendlens.db');
+
+// ─── Schema & migration ───────────────────────────────────────────────────────
+//
+// Strategy:
+//   • CREATE TABLE IF NOT EXISTS with the full schema (handles fresh installs)
+//   • ALTER TABLE ADD COLUMN for each new field (handles existing installs;
+//     SQLite throws if the column already exists — we catch and ignore those)
+//   • CREATE UNIQUE INDEX IF NOT EXISTS on smsId (deduplication)
+//
+// To extend the schema in future: add a new ALTER TABLE entry to `migrations`
+// and bump nothing else — it is safe to re-run on every launch.
+
+db.execSync(`
+  CREATE TABLE IF NOT EXISTS expenses (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    smsId         TEXT,
+    rawText       TEXT    NOT NULL,
+    bank          TEXT,
+    type          TEXT,
+    channel       TEXT,
+    amount        TEXT,
+    currency      TEXT    DEFAULT 'INR',
+    merchant      TEXT,
+    date          TEXT,
+    savedAt       TEXT,
+    spendCategory TEXT    DEFAULT 'unknown',
+    scarcityNudge TEXT,
+    confidence    REAL    DEFAULT 1.0,
+    source        TEXT    DEFAULT 'rule_based',
+    status        TEXT    NOT NULL DEFAULT 'unprocessed'
+  );
+`);
+
+// Add columns that may be missing on existing installs
+const migrations = [
+  `ALTER TABLE expenses ADD COLUMN smsId         TEXT;`,
+  `ALTER TABLE expenses ADD COLUMN bank          TEXT;`,
+  `ALTER TABLE expenses ADD COLUMN type          TEXT;`,
+  `ALTER TABLE expenses ADD COLUMN channel       TEXT;`,
+  `ALTER TABLE expenses ADD COLUMN currency      TEXT DEFAULT 'INR';`,
+  `ALTER TABLE expenses ADD COLUMN savedAt       TEXT;`,
+  `ALTER TABLE expenses ADD COLUMN spendCategory TEXT DEFAULT 'unknown';`,
+  `ALTER TABLE expenses ADD COLUMN scarcityNudge TEXT;`,
+  `ALTER TABLE expenses ADD COLUMN confidence    REAL DEFAULT 1.0;`,
+  `ALTER TABLE expenses ADD COLUMN source        TEXT DEFAULT 'rule_based';`,
+];
+
+for (const sql of migrations) {
+  try {
+    db.execSync(sql);
+  } catch {
+    // Column already exists — safe to ignore
+  }
+}
+
+// Unique index on smsId prevents duplicate SMS rows on re-scan
+db.execSync(`
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_expenses_smsId ON expenses(smsId)
+  WHERE smsId IS NOT NULL;
+`);
+
+// ─── Types ────────────────────────────────────────────────────────────────────
+
+export interface ExpenseRow {
+  id:            number;
+  smsId:         string | null;
+  rawText:       string;
+  bank:          string | null;
+  type:          string | null;   // 'debit' | 'credit' | 'refund' | 'transfer'
+  channel:       string | null;
+  amount:        string | null;
+  currency:      string;
+  merchant:      string | null;
+  date:          string | null;
+  savedAt:       string | null;
+  spendCategory: string;
+  scarcityNudge: string | null;
+  confidence:    number;
+  source:        string;
+  status:        string;
+}
+
+// ─── Public API ───────────────────────────────────────────────────────────────
+
+/**
+ * Insert a fully-formed expense row.
+ * Uses INSERT OR IGNORE so duplicate smsIds are silently skipped.
+ * Returns the inserted row ID, or 0 if the row was ignored (duplicate).
+ */
+export function saveExpense(row: Omit<ExpenseRow, 'id'>): number {
+  const result = db.runSync(
+    `INSERT OR IGNORE INTO expenses
+       (smsId, rawText, bank, type, channel, amount, currency,
+        merchant, date, savedAt, spendCategory, scarcityNudge,
+        confidence, source, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+    row.smsId,
+    row.rawText,
+    row.bank,
+    row.type,
+    row.channel,
+    row.amount,
+    row.currency,
+    row.merchant,
+    row.date,
+    row.savedAt,
+    row.spendCategory,
+    row.scarcityNudge,
+    row.confidence,
+    row.source,
+    row.status,
+  );
+  return result.lastInsertRowId;
+}
+
+/**
+ * Update an existing row after AI extraction.
+ * Also updates spendCategory and scarcityNudge if the model returned them.
+ */
+export function updateExpenseAI(
+  id:            number,
+  merchant:      string,
+  amount:        string,
+  spendCategory: string,
+  scarcityNudge: string | null,
+): void {
+  db.runSync(
+    `UPDATE expenses
+     SET merchant = ?, amount = ?, spendCategory = ?,
+         scarcityNudge = ?, source = 'ai_inference', status = 'processed'
+     WHERE id = ?;`,
+    merchant,
+    amount,
+    spendCategory,
+    scarcityNudge,
+    id,
+  );
+}
+
+/**
+ * Delete a single row by id — lets users remove false positives or duplicates.
+ */
+export function deleteExpense(id: number): void {
+  db.runSync('DELETE FROM expenses WHERE id = ?;', id);
+}
+
+/**
+ * Manually correct the type of a transaction (e.g. flip debit → credit when
+ * someone paid you money that the parser misclassified).
+ */
+export function updateExpenseType(id: number, type: string): void {
+  db.runSync('UPDATE expenses SET type = ? WHERE id = ?;', type, id);
+}
+
+/**
+ * Save manual tag from TagSheet — updates both category and type in one shot.
+ */
+export function updateExpenseTag(id: number, spendCategory: string, type: string | null): void {
+  db.runSync(
+    `UPDATE expenses SET spendCategory = ?, type = ?, status = 'processed', source = 'manual' WHERE id = ?;`,
+    spendCategory,
+    type,
+    id,
+  );
+}
+
+/**
+ * Wipe all rows — used from the debug panel to force a clean rescan.
+ */
+export function clearAllExpenses(): void {
+  db.execSync('DELETE FROM expenses;');
+}
+
+/**
+ * Fetch all expense rows, newest first.
+ */
+export function getAllExpenses(): ExpenseRow[] {
+  return db.getAllSync(
+    'SELECT * FROM expenses ORDER BY COALESCE(date, savedAt) DESC, id DESC;'
+  ) as ExpenseRow[];
+}
