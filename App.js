@@ -18,12 +18,14 @@ import {
 
 import AnalyticsPanel from './src/screens/AnalyticsPanel';
 import CategoryPanel  from './src/screens/CategoryPanel';
+import BillsPanel     from './src/screens/BillsPanel';
 import TagSheet       from './src/screens/TagSheet';
 import { processQueue, _setPowerStateOverride } from './src/services/BackgroundProcessor';
 
 const SCREEN_WIDTH = Dimensions.get('window').width;
 import SmsAndroid from 'react-native-get-sms-android';
-import { saveExpense, getAllExpenses, updateExpenseAI, clearAllExpenses, deleteExpense, updateExpenseType, updateExpenseTag } from './src/db/database';
+import { saveExpense, getAllExpenses, updateExpenseAI, clearAllExpenses, deleteExpense, updateExpenseType, updateExpenseTag, instrumentKey, getRowsMissingInstrument, setExpenseInstrument } from './src/db/database';
+import { extractLast4 } from './src/utils/extractInstrument';
 import { extractWithLocalModel } from './src/services/aiService';
 import { MobileParser } from './src/parser/MobileParser';
 import { isFinancialSMS } from './src/utils/smsGatekeeper';
@@ -111,7 +113,7 @@ export default function App() {
   const [expenses,          setExpenses]          = useState([]);
   const [period,            setPeriod]            = useState('monthly');   // analytics panel only
   const [timeFilter,        setTimeFilter]        = useState('3M');        // main list filter
-  const [currentPanel,      setCurrentPanel]      = useState(1);           // 0=Categories 1=Main 2=Analytics
+  const [currentPanel,      setCurrentPanel]      = useState(1);           // 0=Categories 1=Main 2=Analytics 3=Bills
   const [selectedCategory,  setSelectedCategory]  = useState(null);
   const [tagSheetItem,      setTagSheetItem]      = useState(null);
   const pagerRef = useRef(null);
@@ -188,6 +190,12 @@ export default function App() {
   // ── DB fetch ─────────────────────────────────────────────────────────────────
   const fetchExpenses = useCallback(() => {
     try {
+      // One-time backfill: tag older rows with the card/account they used
+      getRowsMissingInstrument().forEach(r => {
+        const { cardLast4, accountLast4 } = extractLast4(r.rawText);
+        const key = instrumentKey(r.bank, cardLast4, accountLast4);
+        if (key) setExpenseInstrument(r.id, key);
+      });
       const rows = getAllExpenses();
       setExpenses(rows);
     } catch (err) {
@@ -261,6 +269,14 @@ export default function App() {
                 else if (tx.type === 'credit_payment')       dbType = 'credit';
                 else if (tx.type === 'debit')                dbType = 'debit';
 
+                // Which card / account was used (template groups first, SMS text as fallback)
+                const fallback = extractLast4(msg.body);
+                const instrument = instrumentKey(
+                  tx.bank,
+                  tx.cardLast4 ?? fallback.cardLast4,
+                  tx.accountLast4 ?? (tx.cardLast4 ? null : fallback.accountLast4),
+                );
+
                 saveExpense({
                   smsId,
                   rawText:       msg.body,
@@ -277,6 +293,7 @@ export default function App() {
                   confidence:    1.0,
                   source:        'rule_based',
                   status:        'processed',
+                  instrument,
                 });
                 ruleCount++;
 
@@ -575,7 +592,7 @@ export default function App() {
     );
   }
 
-  const PANEL_TITLES = ['Categories', 'SpendLens', 'Analytics'];
+  const PANEL_TITLES = ['Categories', 'SpendLens', 'Analytics', 'Bills'];
 
   return (
     <SafeAreaView style={styles.safe}>
@@ -595,7 +612,7 @@ export default function App() {
       {/* ── Panel dots indicator ─────────────────────────────────────────────── */}
       <View style={styles.dotsRow}>
         <Text style={styles.swipeHint}>←  swipe</Text>
-        {[0, 1, 2].map(i => (
+        {[0, 1, 2, 3].map(i => (
           <View key={i} style={[styles.dot, currentPanel === i && styles.dotActive]} />
         ))}
         <Text style={styles.swipeHint}>swipe  →</Text>
@@ -770,6 +787,11 @@ export default function App() {
             period={period}
             setPeriod={setPeriod}
           />
+        </View>
+
+        {/* ── Panel 3: Bills — spend since last bill per card / account ───────── */}
+        <View style={styles.panel}>
+          <BillsPanel expenses={expenses} />
         </View>
       </ScrollView>
 

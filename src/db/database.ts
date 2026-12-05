@@ -48,6 +48,7 @@ const migrations = [
   `ALTER TABLE expenses ADD COLUMN scarcityNudge TEXT;`,
   `ALTER TABLE expenses ADD COLUMN confidence    REAL DEFAULT 1.0;`,
   `ALTER TABLE expenses ADD COLUMN source        TEXT DEFAULT 'rule_based';`,
+  `ALTER TABLE expenses ADD COLUMN instrument    TEXT;`,
 ];
 
 for (const sql of migrations) {
@@ -62,6 +63,14 @@ for (const sql of migrations) {
 db.execSync(`
   CREATE UNIQUE INDEX IF NOT EXISTS idx_expenses_smsId ON expenses(smsId)
   WHERE smsId IS NOT NULL;
+`);
+
+// Per-instrument settings (card / account): the user's last bill date
+db.execSync(`
+  CREATE TABLE IF NOT EXISTS instruments (
+    id           TEXT PRIMARY KEY,
+    lastBillDate TEXT
+  );
 `);
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -83,6 +92,12 @@ export interface ExpenseRow {
   confidence:    number;
   source:        string;
   status:        string;
+  instrument?:   string | null;  // e.g. 'ICICI|card|1234' — see instrumentKey()
+}
+
+export interface InstrumentSetting {
+  id:           string;
+  lastBillDate: string | null;
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -97,8 +112,8 @@ export function saveExpense(row: Omit<ExpenseRow, 'id'>): number {
     `INSERT OR IGNORE INTO expenses
        (smsId, rawText, bank, type, channel, amount, currency,
         merchant, date, savedAt, spendCategory, scarcityNudge,
-        confidence, source, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        confidence, source, status, instrument)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
     row.smsId,
     row.rawText,
     row.bank,
@@ -114,6 +129,7 @@ export function saveExpense(row: Omit<ExpenseRow, 'id'>): number {
     row.confidence,
     row.source,
     row.status,
+    row.instrument ?? null,
   );
   return result.lastInsertRowId;
 }
@@ -183,4 +199,47 @@ export function getAllExpenses(): ExpenseRow[] {
   return db.getAllSync(
     'SELECT * FROM expenses ORDER BY COALESCE(date, savedAt) DESC, id DESC;'
   ) as ExpenseRow[];
+}
+
+// ─── Instruments (cards / accounts) ──────────────────────────────────────────
+
+/**
+ * Build a stable key for the card/account a transaction used.
+ * 'ICICI|card|1234', 'Kotak|account|5678', or 'Paytm|other|' when no last-4.
+ */
+export function instrumentKey(
+  bank: string | null,
+  cardLast4: string | null,
+  accountLast4: string | null,
+): string | null {
+  if (!bank) return null;
+  if (cardLast4)    return `${bank}|card|${cardLast4}`;
+  if (accountLast4) return `${bank}|account|${accountLast4}`;
+  return `${bank}|other|`;
+}
+
+/** Rows saved before instruments existed — re-parsed once to fill the column. */
+export function getRowsMissingInstrument(): { id: number; bank: string; rawText: string }[] {
+  return db.getAllSync(
+    `SELECT id, bank, rawText FROM expenses
+     WHERE instrument IS NULL AND bank IS NOT NULL AND rawText IS NOT NULL;`
+  ) as { id: number; bank: string; rawText: string }[];
+}
+
+export function setExpenseInstrument(id: number, instrument: string): void {
+  db.runSync('UPDATE expenses SET instrument = ? WHERE id = ?;', instrument, id);
+}
+
+export function getInstrumentSettings(): InstrumentSetting[] {
+  return db.getAllSync('SELECT id, lastBillDate FROM instruments;') as InstrumentSetting[];
+}
+
+/** Save the user's last bill / payment date (ISO yyyy-mm-dd) for a card or account. */
+export function setInstrumentBillDate(id: string, lastBillDate: string): void {
+  db.runSync(
+    `INSERT INTO instruments (id, lastBillDate) VALUES (?, ?)
+     ON CONFLICT(id) DO UPDATE SET lastBillDate = excluded.lastBillDate;`,
+    id,
+    lastBillDate,
+  );
 }
