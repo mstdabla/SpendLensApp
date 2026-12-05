@@ -26,6 +26,8 @@ const SCREEN_WIDTH = Dimensions.get('window').width;
 import SmsAndroid from 'react-native-get-sms-android';
 import { saveExpense, getAllExpenses, updateExpenseAI, clearAllExpenses, deleteExpense, updateExpenseType, updateExpenseTag, instrumentKey, getRowsMissingInstrument, setExpenseInstrument } from './src/db/database';
 import { extractLast4 } from './src/utils/extractInstrument';
+import { DateRangeBar, DateRangePicker } from './src/components/DateRange';
+import { startOfDay, endOfDay } from './src/utils/dateRange';
 import { extractWithLocalModel } from './src/services/aiService';
 import { MobileParser } from './src/parser/MobileParser';
 import { isFinancialSMS } from './src/utils/smsGatekeeper';
@@ -116,14 +118,19 @@ export default function App() {
   const [currentPanel,      setCurrentPanel]      = useState(1);           // 0=Categories 1=Main 2=Analytics 3=Bills
   const [selectedCategory,  setSelectedCategory]  = useState(null);
   const [tagSheetItem,      setTagSheetItem]      = useState(null);
+  const [mainRange,         setMainRange]         = useState(null);        // { start, end } for CUSTOM
+  const [periodRange,       setPeriodRange]       = useState(null);        // custom range for Analytics + Categories
+  const [rangePicker,       setRangePicker]       = useState(null);        // 'main' | 'period' | null
   const pagerRef = useRef(null);
 
   // ── Time-filter start date ────────────────────────────────────────────────
-  const TIME_FILTER_OPTIONS = ['1M', '3M', '6M', 'ALL'];
-  const TIME_FILTER_LABELS  = { '1M': 'Last 30 days', '3M': 'Last 3 months', '6M': 'Last 6 months', ALL: 'All time' };
+  const TIME_FILTER_OPTIONS = ['1M', '3M', '6M', 'ALL', 'CUSTOM'];
+  const TIME_FILTER_BUTTONS = { CUSTOM: 'Custom' };
+  const TIME_FILTER_LABELS  = { '1M': 'Last 30 days', '3M': 'Last 3 months', '6M': 'Last 6 months', ALL: 'All time', CUSTOM: 'Custom range' };
 
   const getTimeFilterStart = useCallback((tf) => {
-    if (tf === 'ALL') return new Date(0);
+    if (tf === 'CUSTOM' && mainRange) return startOfDay(mainRange.start);
+    if (tf === 'ALL' || tf === 'CUSTOM') return new Date(0);
     const now = new Date();
     const s = new Date(now);
     if (tf === '1M') s.setMonth(s.getMonth() - 1);
@@ -131,7 +138,7 @@ export default function App() {
     if (tf === '6M') s.setMonth(s.getMonth() - 6);
     s.setHours(0, 0, 0, 0);
     return s;
-  }, []);
+  }, [mainRange]);
 
   // ── Period start helper (Analytics panel) ────────────────────────────────
   const getPeriodStart = useCallback((p) => {
@@ -145,14 +152,21 @@ export default function App() {
   }, []);
 
   // ── Main panel filtering + stats (driven by timeFilter) ──────────────────
-  const { filtered, totalSpent, totalRefunded, netSpend, runRate, periodLabel, categoryBreakdown } = useMemo(() => {
+  const { filtered, totalSpent, totalRefunded, netSpend, runRate, periodLabel, categoryBreakdown, rangeStart, rangeEnd } = useMemo(() => {
     const now   = new Date();
     const start = getTimeFilterStart(timeFilter);
+    const end   = timeFilter === 'CUSTOM' && mainRange ? endOfDay(mainRange.end) : now;
 
     const inPeriod = expenses.filter(e => {
       const d = new Date(e.date ?? e.savedAt ?? 0);
-      return d >= start && d <= now;
+      return d >= start && d <= end;
     });
+
+    // Dates shown under the filter: "All time" starts at the oldest transaction
+    const last       = expenses[expenses.length - 1];
+    const oldest     = last ? new Date(last.date ?? last.savedAt ?? now) : now;
+    const rangeStart = start.getTime() === 0 ? oldest : start;
+    const rangeEnd   = end;
 
     // Apply selectedCategory filter on top
     const filtered = selectedCategory
@@ -170,7 +184,7 @@ export default function App() {
     // Run rate — only meaningful for defined windows
     const daysElapsed = Math.max(1, Math.ceil((now - start) / 86400000));
     const totalDays   = timeFilter === '1M' ? 30 : timeFilter === '3M' ? 90 : timeFilter === '6M' ? 180 : daysElapsed;
-    const runRate     = timeFilter === 'ALL' ? 0 : (totalSpent / daysElapsed) * totalDays;
+    const runRate     = timeFilter === 'ALL' || timeFilter === 'CUSTOM' ? 0 : (totalSpent / daysElapsed) * totalDays;
 
     const periodLabel = TIME_FILTER_LABELS[timeFilter] ?? timeFilter;
 
@@ -184,8 +198,8 @@ export default function App() {
       .sort((a, b) => b[1] - a[1])
       .map(([cat, amt]) => ({ cat, amt }));
 
-    return { filtered, totalSpent, totalRefunded, netSpend, runRate, periodLabel, categoryBreakdown };
-  }, [expenses, timeFilter, selectedCategory, getTimeFilterStart]);
+    return { filtered, totalSpent, totalRefunded, netSpend, runRate, periodLabel, categoryBreakdown, rangeStart, rangeEnd };
+  }, [expenses, timeFilter, selectedCategory, getTimeFilterStart, mainRange]);
 
   // ── DB fetch ─────────────────────────────────────────────────────────────────
   const fetchExpenses = useCallback(() => {
@@ -636,6 +650,7 @@ export default function App() {
           <CategoryPanel
             expenses={expenses}
             period={period}
+            customRange={periodRange}
             selectedCategory={selectedCategory}
             onSelectCategory={(cat) => {
               setSelectedCategory(cat);
@@ -657,7 +672,10 @@ export default function App() {
                 <TouchableOpacity
                   key={opt}
                   style={[styles.timeFilterBtn, isActive && styles.timeFilterBtnActive]}
-                  onPress={() => setTimeFilter(opt)}
+                  onPress={() => {
+                    setTimeFilter(opt);
+                    if (opt === 'CUSTOM') setRangePicker('main');
+                  }}
                   activeOpacity={0.7}
                 >
                   <Text
@@ -666,12 +684,19 @@ export default function App() {
                     adjustsFontSizeToFit
                     minimumFontScale={0.8}
                   >
-                    {opt}
+                    {TIME_FILTER_BUTTONS[opt] ?? opt}
                   </Text>
                 </TouchableOpacity>
               );
             })}
           </View>
+
+          {/* Exact dates of the selected window */}
+          <DateRangeBar
+            start={rangeStart}
+            end={rangeEnd}
+            onPress={timeFilter === 'CUSTOM' ? () => setRangePicker('main') : undefined}
+          />
 
           {/* Summary cards */}
           <View style={styles.summaryGrid}>
@@ -708,7 +733,7 @@ export default function App() {
                 ₹{Math.abs(netSpend).toLocaleString('en-IN', { maximumFractionDigits: 0 })}
               </Text>
             </View>
-            {timeFilter !== 'ALL' && (
+            {timeFilter !== 'ALL' && timeFilter !== 'CUSTOM' && (
               <View style={[styles.summaryCard, styles.summaryCardAccent]}>
                 <Text style={styles.summaryCardLabel} numberOfLines={1}>RUN RATE</Text>
                 <Text
@@ -786,6 +811,8 @@ export default function App() {
             expenses={expenses}
             period={period}
             setPeriod={setPeriod}
+            customRange={periodRange}
+            onEditCustom={() => setRangePicker('period')}
           />
         </View>
 
@@ -794,6 +821,24 @@ export default function App() {
           <BillsPanel expenses={expenses} />
         </View>
       </ScrollView>
+
+      {/* ── Custom date range picker (main list or Analytics/Categories) ────── */}
+      <DateRangePicker
+        visible={!!rangePicker}
+        initialStart={(rangePicker === 'main' ? mainRange : periodRange)?.start}
+        initialEnd={(rangePicker === 'main' ? mainRange : periodRange)?.end}
+        onCancel={() => {
+          // Leaving Custom with no range picked → fall back to a normal filter
+          if (rangePicker === 'main' && !mainRange) setTimeFilter('1M');
+          if (rangePicker === 'period' && !periodRange) setPeriod('monthly');
+          setRangePicker(null);
+        }}
+        onApply={range => {
+          if (rangePicker === 'main') setMainRange(range);
+          else { setPeriodRange(range); setPeriod('custom'); }
+          setRangePicker(null);
+        }}
+      />
 
       {/* ── Tag Sheet ────────────────────────────────────────────────────────── */}
       <TagSheet

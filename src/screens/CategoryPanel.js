@@ -12,6 +12,8 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { getPeriodBounds } from '../utils/dateRange';
+import { DateRangeBar } from '../components/DateRange';
 
 const CATEGORY_META = {
   essential: { label: 'Essential', color: '#2E7D32', icon: '🏠', desc: 'Groceries, utilities, health' },
@@ -22,37 +24,17 @@ const CATEGORY_META = {
 
 const CAT_ORDER = ['essential', 'impulse', 'luxury', 'unknown'];
 
-function getPeriodStart(period) {
-  const now = new Date();
-  if (period === 'weekly') {
-    const s = new Date(now);
-    s.setDate(now.getDate() - 6);
-    s.setHours(0, 0, 0, 0);
-    return s;
-  }
-  if (period === 'monthly')  return new Date(now.getFullYear(), now.getMonth(), 1);
-  if (period === '3months') {
-    const s = new Date(now);
-    s.setMonth(now.getMonth() - 3);
-    s.setHours(0, 0, 0, 0);
-    return s;
-  }
-  // ytd
-  return new Date(now.getFullYear(), 0, 1);
-}
-
-export default function CategoryPanel({ expenses, period, selectedCategory, onSelectCategory }) {
+export default function CategoryPanel({ expenses, period, customRange, selectedCategory, onSelectCategory }) {
   const [expandedCat, setExpandedCat] = useState(null);
 
   const stats = useMemo(() => {
-    const now   = new Date();
-    const start = getPeriodStart(period);
+    const { now, start, end } = getPeriodBounds(period, customRange);
 
     const debits = expenses.filter(e => {
       if (e.type !== 'debit' && e.type !== null && e.type !== undefined) return false;
       if (!e.amount) return false;
       const d = new Date(e.date ?? e.savedAt ?? 0);
-      return d >= start && d <= now;
+      return d >= start && d <= end;
     });
 
     const totalSpent = debits.reduce((s, e) => s + (parseFloat(e.amount) || 0), 0);
@@ -79,10 +61,10 @@ export default function CategoryPanel({ expenses, period, selectedCategory, onSe
       return { key, total, pct, topMerchants, txCount: debits.filter(e => (CAT_ORDER.includes(e.spendCategory) ? e.spendCategory : 'unknown') === key).length };
     }).filter(c => c.total > 0 || c.txCount > 0);
 
-    return { categories, totalSpent, totalDebits: debits.length };
-  }, [expenses, period]);
+    return { categories, totalSpent, totalDebits: debits.length, start, end: end > now ? now : end };
+  }, [expenses, period, customRange]);
 
-  const PERIOD_LABELS = { weekly: 'This Week', monthly: 'This Month', '3months': 'Last 3 Months', ytd: 'Year to Date' };
+  const PERIOD_LABELS = { weekly: 'This Week', monthly: 'This Month', '3months': 'Last 3 Months', ytd: 'Year to Date', custom: 'Custom Range' };
 
   return (
     <ScrollView
@@ -90,6 +72,10 @@ export default function CategoryPanel({ expenses, period, selectedCategory, onSe
       contentContainerStyle={styles.content}
       showsVerticalScrollIndicator={false}
     >
+      {/* ── Exact dates (period is chosen in Analytics) ───────────────────────── */}
+      <View style={{ height: 12 }} />
+      <DateRangeBar start={stats.start} end={stats.end} />
+
       {/* ── Hero summary ──────────────────────────────────────────────────────── */}
       <View style={styles.heroBox}>
         <Text style={styles.heroLabel}>{PERIOD_LABELS[period] ?? 'Period'}</Text>

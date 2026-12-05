@@ -18,6 +18,7 @@ import {
 } from 'react-native';
 import { getInstrumentSettings, setInstrumentBillDate } from '../db/database';
 import { instrumentLabel } from '../utils/extractInstrument';
+import { fmtDate, daysBetween } from '../utils/dateRange';
 
 const FOREX_RATES = { INR:1, USD:85, EUR:91, GBP:107, AED:23, SGD:63, AUD:54, CAD:62, JPY:0.56 };
 const toINR = (amount, currency) => (parseFloat(amount) || 0) * (FOREX_RATES[(currency ?? 'INR').toUpperCase()] ?? 1);
@@ -190,6 +191,11 @@ function InstrumentCard({ card: c, open, onToggle, onPickDate }) {
           <Text style={styles.chevron}>{open ? '▲' : '▼'}</Text>
         </View>
 
+        <View style={styles.rangeRow}>
+          <Text style={styles.rangeText}>{fmtDate(c.since)}  →  {fmtDate(new Date())}</Text>
+          <Text style={styles.rangeDays}>{daysBetween(c.since, new Date())} days</Text>
+        </View>
+
         <View style={styles.statRow}>
           <View style={styles.stat}>
             <Text style={styles.statLabel}>{c.lastBill ? 'Since last bill' : 'Last 14 days'}</Text>
@@ -360,6 +366,10 @@ const styles = StyleSheet.create({
   cardHeader:   { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 },
   cardTitle:    { fontSize: 15, color: '#EEE', fontWeight: '700', flex: 1 },
   chevron:      { fontSize: 10, color: '#555', marginLeft: 8 },
+  rangeRow:     { flexDirection: 'row', justifyContent: 'space-between', backgroundColor: '#161A20',
+                  borderRadius: 6, paddingHorizontal: 10, paddingVertical: 6, marginBottom: 10 },
+  rangeText:    { fontSize: 12, color: '#EEE', fontWeight: '700' },
+  rangeDays:    { fontSize: 11, color: '#00FF66', fontWeight: '600' },
 
   statRow:      { flexDirection: 'row' },
   stat:         { flex: 1 },

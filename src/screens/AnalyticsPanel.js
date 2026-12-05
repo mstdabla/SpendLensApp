@@ -13,6 +13,8 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { getPeriodBounds, startOfDay, DAY_MS } from '../utils/dateRange';
+import { DateRangeBar } from '../components/DateRange';
 
 const { width: W } = Dimensions.get('window');
 const MAX_BAR_H    = 80;
@@ -22,41 +24,43 @@ const PERIODS = [
   { key: 'monthly',  label: 'Month' },
   { key: '3months',  label: '3M'    },
   { key: 'ytd',      label: 'YTD'   },
+  { key: 'custom',   label: 'Custom' },
 ];
-
-function getPeriodBounds(period) {
-  const now = new Date();
-  let start;
-  let totalDays;
-
-  if (period === 'weekly') {
-    start = new Date(now);
-    start.setDate(now.getDate() - 6);
-    start.setHours(0, 0, 0, 0);
-    totalDays = 7;
-  } else if (period === 'monthly') {
-    start     = new Date(now.getFullYear(), now.getMonth(), 1);
-    totalDays = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-  } else if (period === '3months') {
-    start     = new Date(now);
-    start.setMonth(now.getMonth() - 3);
-    start.setHours(0, 0, 0, 0);
-    totalDays = 90;
-  } else {
-    // ytd
-    start     = new Date(now.getFullYear(), 0, 1);
-    totalDays = Math.ceil((now - start) / 86400000) + 1;
-  }
-
-  return { now, start, totalDays };
-}
 
 const FOREX_RATES = { INR:1, USD:85, EUR:91, GBP:107, AED:23, SGD:63, AUD:54, CAD:62, JPY:0.56 };
 const toINR = (amount, currency) => (parseFloat(amount) || 0) * (FOREX_RATES[(currency ?? 'INR').toUpperCase()] ?? 1);
 
-function buildChartData(period, debits, now, start) {
+function buildChartData(period, debits, now, start, end) {
   const dateOf = e => (e.date ?? e.savedAt ?? '').slice(0, 10);
   const amtOf  = list => list.reduce((s, e) => s + toINR(e.amount, e.currency), 0);
+  const dOf    = e => new Date(e.date ?? e.savedAt ?? 0);
+
+  if (period === 'custom') {
+    const days = Math.round((startOfDay(end) - startOfDay(start)) / DAY_MS) + 1;
+    if (days <= 62) {
+      // One bar per day
+      return Array.from({ length: days }, (_, i) => {
+        const dStart = new Date(startOfDay(start).getTime() + i * DAY_MS);
+        const dEnd   = new Date(dStart.getTime() + DAY_MS);
+        return {
+          label:   String(dStart.getDate()),
+          amount:  amtOf(debits.filter(e => { const d = dOf(e); return d >= dStart && d < dEnd; })),
+          isToday: +dStart === +startOfDay(now),
+        };
+      });
+    }
+    // Longer ranges: one bar per month
+    const bars = [];
+    for (let m = new Date(start.getFullYear(), start.getMonth(), 1); m <= end; m = new Date(m.getFullYear(), m.getMonth() + 1, 1)) {
+      const mEnd = new Date(m.getFullYear(), m.getMonth() + 1, 1);
+      bars.push({
+        label:   m.toLocaleDateString('en-IN', { month: 'short' }),
+        amount:  amtOf(debits.filter(e => { const d = dOf(e); return d >= m && d < mEnd; })),
+        isToday: false,
+      });
+    }
+    return bars;
+  }
 
   if (period === 'weekly') {
     return Array.from({ length: 7 }, (_, i) => {
@@ -108,13 +112,13 @@ function buildChartData(period, debits, now, start) {
   });
 }
 
-export default function AnalyticsPanel({ expenses, period, setPeriod }) {
+export default function AnalyticsPanel({ expenses, period, setPeriod, customRange, onEditCustom }) {
   const stats = useMemo(() => {
-    const { now, start, totalDays } = getPeriodBounds(period);
+    const { now, start, end, totalDays } = getPeriodBounds(period, customRange);
 
     const inPeriod = expenses.filter(e => {
       const d = new Date(e.date ?? e.savedAt ?? 0);
-      return d >= start && d <= now;
+      return d >= start && d <= end;
     });
 
     const debits  = inPeriod.filter(e => e.type === 'debit');
@@ -124,13 +128,13 @@ export default function AnalyticsPanel({ expenses, period, setPeriod }) {
     const totalRefunded = credits.reduce((s, e) => s + toINR(e.amount, e.currency), 0);
     const netSpend      = totalSpent - totalRefunded;
 
-    const daysElapsed   = Math.max(1, Math.ceil((now - start) / 86400000));
+    const daysElapsed   = Math.max(1, Math.min(totalDays, Math.ceil((Math.min(now, end) - start) / 86400000)));
     const runRate       = (totalSpent / daysElapsed) * totalDays;
     const daysProgress  = Math.min(daysElapsed / totalDays, 1);
     const spendProgress = runRate > 0 ? Math.min(totalSpent / runRate, 1) : 0;
 
     // Previous period comparison
-    const duration    = now - start;
+    const duration    = end - start;
     const prevStart   = new Date(start.getTime() - duration);
     const prevDebits  = expenses.filter(e => {
       const d = new Date(e.date ?? e.savedAt ?? 0);
@@ -150,10 +154,10 @@ export default function AnalyticsPanel({ expenses, period, setPeriod }) {
       .slice(0, 5)
       .map(([name, amt]) => ({ name, amt }));
 
-    const chartData = buildChartData(period, debits, now, start);
+    const chartData = buildChartData(period, debits, now, start, end);
 
-    return { totalSpent, totalRefunded, netSpend, runRate, daysProgress, spendProgress, trend, topMerchants, chartData, daysElapsed, totalDays };
-  }, [expenses, period]);
+    return { start, end: end > now ? now : end, totalSpent, totalRefunded, netSpend, runRate, daysProgress, spendProgress, trend, topMerchants, chartData, daysElapsed, totalDays };
+  }, [expenses, period, customRange]);
 
   const maxBar = Math.max(...stats.chartData.map(d => d.amount), 1);
 
@@ -169,7 +173,7 @@ export default function AnalyticsPanel({ expenses, period, setPeriod }) {
           <TouchableOpacity
             key={p.key}
             style={[styles.periodTab, period === p.key && styles.periodTabActive]}
-            onPress={() => setPeriod(p.key)}
+            onPress={() => (p.key === 'custom' ? onEditCustom() : setPeriod(p.key))}
             activeOpacity={0.7}
           >
             <Text style={[styles.periodTabText, period === p.key && styles.periodTabTextActive]}>
@@ -178,6 +182,13 @@ export default function AnalyticsPanel({ expenses, period, setPeriod }) {
           </TouchableOpacity>
         ))}
       </View>
+
+      {/* ── Exact dates of the selected period ──────────────────────────────── */}
+      <DateRangeBar
+        start={stats.start}
+        end={stats.end}
+        onPress={period === 'custom' ? onEditCustom : undefined}
+      />
 
       {/* ── Headline ────────────────────────────────────────────────────────── */}
       <View style={styles.headline}>
