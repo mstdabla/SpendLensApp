@@ -38,7 +38,7 @@ yarn-error.*
 
 # generated native folders
 /ios
-/android
+# /android is committed: it has custom changes (app icon). Do not run expo prebuild.
 
 # personal data — never commit real SMS or expense exports
 all_sms.txt
