@@ -660,7 +660,7 @@ export default function App() {
     );
   }
 
-  const PANEL_TITLES = ['Categories', 'SpendLens', 'Analytics', 'Bills'];
+  const PANEL_TITLES = ['Categories', 'Hisaab', 'Analytics', 'Bills'];
 
   return (
     <SafeAreaView style={styles.safe}>
