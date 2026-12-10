@@ -20,15 +20,17 @@ import AnalyticsPanel from './src/screens/AnalyticsPanel';
 import CategoryPanel  from './src/screens/CategoryPanel';
 import BillsPanel     from './src/screens/BillsPanel';
 import TagSheet       from './src/screens/TagSheet';
+import SettingsSheet  from './src/screens/SettingsSheet';
+import ManualEntrySheet from './src/screens/ManualEntrySheet';
 import { processQueue, _setPowerStateOverride } from './src/services/BackgroundProcessor';
 
 const SCREEN_WIDTH = Dimensions.get('window').width;
 import SmsAndroid from 'react-native-get-sms-android';
-import { saveExpense, getAllExpenses, updateExpenseAI, clearAllExpenses, deleteExpense, updateExpenseType, updateExpenseTag, instrumentKey, getRowsMissingInstrument, setExpenseInstrument } from './src/db/database';
+import { saveExpense, getAllExpenses, updateExpenseAI, clearAllExpenses, deleteExpense, updateExpenseType, updateExpenseTag, updateExpenseFull, addManualExpense, instrumentKey, getRowsMissingInstrument, setExpenseInstrument } from './src/db/database';
 import { extractLast4 } from './src/utils/extractInstrument';
 import { DateRangeBar, DateRangePicker } from './src/components/DateRange';
 import { startOfDay, endOfDay } from './src/utils/dateRange';
-import { extractWithLocalModel } from './src/services/aiService';
+import { extractWithOpenRouter, hasAIKey } from './src/services/onlineAI';
 import { MobileParser } from './src/parser/MobileParser';
 import { isFinancialSMS } from './src/utils/smsGatekeeper';
 import { normalizeMerchant } from './src/utils/normalizeMerchant';
@@ -118,6 +120,10 @@ export default function App() {
   const [currentPanel,      setCurrentPanel]      = useState(1);           // 0=Categories 1=Main 2=Analytics 3=Bills
   const [selectedCategory,  setSelectedCategory]  = useState(null);
   const [tagSheetItem,      setTagSheetItem]      = useState(null);
+  const [manualOpen,        setManualOpen]        = useState(false);       // ManualEntrySheet
+  const [manualItem,        setManualItem]        = useState(null);        // null = add new
+  const [settingsOpen,      setSettingsOpen]      = useState(false);
+  const aiRunning = useRef(false);
   const [mainRange,         setMainRange]         = useState(null);        // { start, end } for CUSTOM
   const [periodRange,       setPeriodRange]       = useState(null);        // custom range for Analytics + Categories
   const [rangePicker,       setRangePicker]       = useState(null);        // 'main' | 'period' | null
@@ -340,6 +346,7 @@ export default function App() {
             );
 
             unstable_batchedUpdates(() => fetchExpenses());
+            autoAIUnparsed();
           },
         );
     } catch (err) {
@@ -412,29 +419,72 @@ export default function App() {
     setBatteryIdx((i) => (i + dir + BATTERY_PRESETS.length) % BATTERY_PRESETS.length);
   }
 
-  async function extractDataWithAI(expenseId, rawText) {
-    console.log('[AI] Starting extraction for id:', expenseId);
+  // Ask OpenRouter to read one SMS and save the result. Returns true on success.
+  async function aiFillRow(item) {
+    const r = await extractWithOpenRouter(item.rawText);
+    if (!r.amount || !(parseFloat(r.amount) > 0)) throw new Error('AI could not find an amount.');
+    const bank = r.bank ?? item.bank ?? null;
+    updateExpenseFull(item.id, {
+      type:          r.type,
+      amount:        String(parseFloat(r.amount)),
+      currency:      r.currency,
+      merchant:      normalizeMerchant(r.merchant) ?? r.merchant ?? null,
+      bank,
+      channel:       r.channel,
+      date:          r.date ? new Date(r.date + 'T12:00:00').toISOString() : (item.date ?? item.savedAt ?? new Date().toISOString()),
+      spendCategory: r.category ?? 'unknown',
+      instrument:    instrumentKey(bank, r.cardLast4, r.cardLast4 ? null : r.accountLast4),
+      source:        'ai_inference',
+    });
+    return true;
+  }
+
+  // Manual button path: try AI, and if it fails open the manual form.
+  async function extractDataWithAI(item) {
+    if (!hasAIKey()) { setSettingsOpen(true); return; }
     try {
-      const { merchant, amount, spendCategory, scarcityNudge } =
-        await extractWithLocalModel(rawText);
-      updateExpenseAI(
-        expenseId,
-        normalizeMerchant(merchant) ?? merchant,
-        amount,
-        spendCategory ?? 'unknown',
-        scarcityNudge ?? null,
-      );
-      console.log(`[AI] Saved merchant="${merchant}" amount="${amount}" category="${spendCategory}" for id=${expenseId}`);
+      await aiFillRow(item);
+      fetchExpenses();
     } catch (err) {
-      console.warn('[AI] Extraction failed:', err);
+      Alert.alert('AI could not read this', `${err.message}\n\nFill it in by hand?`, [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Fill by hand', onPress: () => { setManualItem(item); setManualOpen(true); } },
+      ]);
+    }
+  }
+
+  // After a scan: let AI try rows the rules could not read (max 10 per refresh).
+  async function autoAIUnparsed() {
+    if (aiRunning.current || !hasAIKey()) return;
+    aiRunning.current = true;
+    try {
+      const todo = getAllExpenses().filter(e => e.status === 'unprocessed').slice(0, 10);
+      for (const row of todo) {
+        try { await aiFillRow(row); }
+        catch (err) {
+          console.warn('[AI] auto-fill failed:', err.message);
+          if (/OpenRouter (401|402|403|429)|No OpenRouter key|fetch|Network/i.test(err.message)) break; // key / quota / offline: stop
+        }
+      }
     } finally {
+      aiRunning.current = false;
       fetchExpenses();
     }
   }
 
+  function handleManualSave(fields, item) {
+    if (item) updateExpenseFull(item.id, fields);
+    else addManualExpense(fields, 'Added manually');
+    setManualOpen(false);
+    setManualItem(null);
+    fetchExpenses();
+  }
+
   // Tap → open TagSheet for tagging
   function handleCardPress(item) {
-    setTagSheetItem(item);
+    // Rules + AI could not read it: open the full form. Otherwise quick tag sheet.
+    if (item.status === 'unprocessed') { setManualItem(item); setManualOpen(true); }
+    else setTagSheetItem(item);
   }
 
   // Long-press → destructive actions (delete / AI extract)
@@ -445,8 +495,12 @@ export default function App() {
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: '✦ Extract with AI',
-          onPress: () => extractDataWithAI(item.id, item.rawText),
+          text: '✦ Read with AI',
+          onPress: () => extractDataWithAI(item),
+        },
+        {
+          text: '✎ Edit all details',
+          onPress: () => { setManualItem(item); setManualOpen(true); },
         },
         {
           text: '🗑  Delete transaction',
@@ -532,7 +586,7 @@ export default function App() {
         {/* Pending CTA strip */}
         {isPending && (
           <View style={styles.pendingStrip}>
-            <Text style={styles.pendingStripText}>✦  TAP TO CLASSIFY WITH AI</Text>
+            <Text style={styles.pendingStripText}>✦  TAP TO FILL DETAILS</Text>
           </View>
         )}
 
@@ -618,9 +672,17 @@ export default function App() {
           <Text style={styles.headerTitle}>{PANEL_TITLES[currentPanel]}</Text>
           <Text style={styles.headerSub}>{periodLabel}</Text>
         </View>
-        <TouchableOpacity style={styles.refreshBtn} onPress={scanInbox} activeOpacity={0.7}>
-          <Text style={styles.refreshBtnText}>Refresh</Text>
-        </TouchableOpacity>
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <TouchableOpacity style={styles.refreshBtn} onPress={() => { setManualItem(null); setManualOpen(true); }} activeOpacity={0.7}>
+            <Text style={styles.refreshBtnText}>+ Add</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.refreshBtn} onPress={() => setSettingsOpen(true)} activeOpacity={0.7}>
+            <Text style={styles.refreshBtnText}>AI</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.refreshBtn} onPress={scanInbox} activeOpacity={0.7}>
+            <Text style={styles.refreshBtnText}>Refresh</Text>
+          </TouchableOpacity>
+        </View>
       </View>
 
       {/* ── Panel dots indicator ─────────────────────────────────────────────── */}
@@ -846,6 +908,18 @@ export default function App() {
         item={tagSheetItem}
         onSave={handleTagSave}
         onClose={() => setTagSheetItem(null)}
+      />
+
+      <ManualEntrySheet
+        visible={manualOpen}
+        item={manualItem}
+        onSave={handleManualSave}
+        onClose={() => { setManualOpen(false); setManualItem(null); }}
+      />
+      <SettingsSheet
+        visible={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        onChanged={() => {}}
       />
 
       {/* ── Debug trigger (bottom-right FAB) ─────────────────────────────────── */}

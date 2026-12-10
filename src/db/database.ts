@@ -73,6 +73,14 @@ db.execSync(`
   );
 `);
 
+// Simple key/value settings (OpenRouter key, model)
+db.execSync(`
+  CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+  );
+`);
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export interface ExpenseRow {
@@ -242,4 +250,75 @@ export function setInstrumentBillDate(id: string, lastBillDate: string): void {
     id,
     lastBillDate,
   );
+}
+
+// ─── Settings ────────────────────────────────────────────────────────────────
+
+export function getSetting(key: string): string | null {
+  const r = db.getFirstSync('SELECT value FROM settings WHERE key = ?;', key) as { value: string | null } | null;
+  return r?.value ?? null;
+}
+
+export function setSetting(key: string, value: string): void {
+  db.runSync(
+    `INSERT INTO settings (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value;`,
+    key,
+    value,
+  );
+}
+
+export function deleteSetting(key: string): void {
+  db.runSync('DELETE FROM settings WHERE key = ?;', key);
+}
+
+// ─── Full manual edit ────────────────────────────────────────────────────────
+
+export interface ManualFields {
+  type:          string;
+  amount:        string;
+  currency:      string;
+  merchant:      string | null;
+  bank:          string | null;
+  channel:       string | null;
+  date:          string;          // ISO
+  spendCategory: string;
+  instrument:    string | null;
+  source:        'manual' | 'ai_inference';
+}
+
+/** Overwrite every user-editable field of an existing row. */
+export function updateExpenseFull(id: number, f: ManualFields): void {
+  db.runSync(
+    `UPDATE expenses
+     SET type = ?, amount = ?, currency = ?, merchant = ?, bank = ?, channel = ?,
+         date = ?, spendCategory = ?, instrument = ?, source = ?,
+         confidence = 1.0, status = 'processed'
+     WHERE id = ?;`,
+    f.type, f.amount, f.currency, f.merchant, f.bank, f.channel,
+    f.date, f.spendCategory, f.instrument, f.source, id,
+  );
+}
+
+/** Insert a transaction typed in by hand (no SMS). */
+export function addManualExpense(f: ManualFields, rawText: string): number {
+  const now = new Date().toISOString();
+  return saveExpense({
+    smsId:         `manual-${Date.now()}`,
+    rawText,
+    bank:          f.bank,
+    type:          f.type,
+    channel:       f.channel,
+    amount:        f.amount,
+    currency:      f.currency,
+    merchant:      f.merchant,
+    date:          f.date,
+    savedAt:       now,
+    spendCategory: f.spendCategory,
+    scarcityNudge: null,
+    confidence:    1.0,
+    source:        f.source,
+    status:        'processed',
+    instrument:    f.instrument,
+  });
 }
